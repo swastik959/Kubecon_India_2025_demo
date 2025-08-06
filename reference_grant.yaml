@@ -1,0 +1,15 @@
+# Grants the SecurityPolicy in demo-envoy-gw permission to reference the Service in kyverno
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: grant-from-gateway-demo
+  namespace: kyverno
+spec:
+  from:
+  - group: gateway.envoyproxy.io
+    kind: SecurityPolicy
+    namespace: demo-envoy-gw
+  to:
+  - group: ""
+    kind: Service
+    name: kyverno-authz-server

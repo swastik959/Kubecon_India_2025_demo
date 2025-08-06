@@ -1,0 +1,94 @@
+# Creates the namespace and enables Istio injection
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-istio
+  labels:
+    istio-injection: enabled
+---
+# Deploys the sample application
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-service
+  namespace: demo-istio
+  labels:
+    app: billing-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing-service
+  template:
+    metadata:
+      labels:
+        app: billing-service
+        team: team-beta
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+        ports:
+        - containerPort: 80
+---
+# Exposes the application as a service
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-service
+  namespace: demo-istio
+spec:
+  selector:
+    app: billing-service
+  ports:
+  - port: 80
+    targetPort: 80
+---
+# Istio policy to delegate authorization to Kyverno
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: delegate-to-kyverno-istio
+  namespace: demo-istio
+spec:
+  selector:
+    matchLabels:
+      app: billing-service
+  action: CUSTOM
+  provider:
+    name: kyverno-authz-server.local
+  rules:
+  - {}
+---
+# Kyverno policy to validate the JWT
+apiVersion: envoy.kyverno.io/v1alpha1
+kind: AuthorizationPolicy
+metadata:
+  name: demo
+spec:
+  failurePolicy: Fail
+  variables:
+  - name: authorization
+    expression: object.attributes.request.http.headers[?"authorization"].orValue("").split(" ")
+  - name: token
+    expression: >
+      size(variables.authorization) == 2 && variables.authorization[0].lowerAscii() == "bearer"
+        ? jwt.Decode(variables.authorization[1], "secret")
+        : null
+  deny:
+    # request not authenticated -> 401
+  - match: >
+      variables.token == null || !variables.token.Valid
+    response: >
+      envoy.Denied(401).Response()
+    # request authenticated but not admin role -> 403
+  - match: >
+      variables.token.Claims.?role.orValue("") != "admin"
+    response: >
+      envoy.Denied(403).Response()
+  allow:
+    # request authenticated and admin role -> 200
+  - response: >
+      envoy.Allowed().Response()
+
+

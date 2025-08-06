@@ -1,0 +1,167 @@
+# Creates the namespace for the Envoy Gateway demo
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-envoy-gw
+---
+# Deploys the httpbin application
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: httpbin
+  namespace: demo-envoy-gw
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: httpbin
+  namespace: demo-envoy-gw
+  labels:
+    app: httpbin
+spec:
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 80
+  selector:
+    app: httpbin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: httpbin
+  namespace: demo-envoy-gw
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: httpbin
+      version: v1
+  template:
+    metadata:
+      labels:
+        app: httpbin
+        version: v1
+    spec:
+      serviceAccountName: httpbin
+      containers:
+      - image: docker.io/kennethreitz/httpbin
+        name: httpbin
+        ports:
+        - containerPort: 80
+---
+# Defines how the Envoy proxy is provisioned (as a ClusterIP service)
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: demo-proxy
+  namespace: demo-envoy-gw
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: internet
+        type: ClusterIP
+---
+# Defines the GatewayClass
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: demo-gc
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+# Creates the Gateway instance itself
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: demo-gateway
+  namespace: demo-envoy-gw
+spec:
+  gatewayClassName: demo-gc
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: demo-proxy
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+# Routes traffic from the Gateway to the httpbin service
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: demo-route
+  namespace: demo-envoy-gw
+spec:
+  parentRefs:
+  - name: demo-gateway
+  rules:
+  - backendRefs:
+    - group: ''
+      kind: Service
+      name: httpbin
+      port: 8000
+      weight: 1
+---
+# Kyverno policy to validate the JWT (same logic, different target)
+apiVersion: envoy.kyverno.io/v1alpha1
+kind: AuthorizationPolicy
+metadata:
+  name: demo
+spec:
+  failurePolicy: Fail
+  variables:
+  - name: authorization
+    expression: object.attributes.request.http.headers[?"authorization"].orValue("").split(" ")
+  - name: token
+    expression: >
+      size(variables.authorization) == 2 && variables.authorization[0].lowerAscii() == "bearer"
+        ? jwt.Decode(variables.authorization[1], "secret")
+        : null
+  deny:
+    # request not authenticated -> 401
+  - match: >
+      variables.token == null || !variables.token.Valid
+    response: >
+      envoy.Denied(401).Response()
+    # request authenticated but not admin role -> 403
+  - match: >
+      variables.token.Claims.?role.orValue("") != "admin"
+    response: >
+      envoy.Denied(403).Response()
+  allow:
+    # request authenticated and admin role -> 200
+  - response: >
+      envoy
+        .Allowed()
+        .WithHeader("x-validated-by", "my-security-checkpoint")
+        .WithoutHeader("x-force-authorized")
+        .WithResponseHeader("x-add-custom-response-header", "added")
+        .Response()
+---
+# Envoy Gateway policy to delegate auth to the Kyverno service
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: demo-security-policy
+  namespace: demo-envoy-gw
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: demo-gateway
+  extAuth:
+    grpc:
+      backendRef:
+        group: ""
+        kind: Service
+        name: kyverno-authz-server
+        namespace: kyverno
+        port: 9081
